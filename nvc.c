@@ -7,7 +7,6 @@
 #include <json-c/json.h>
 #include <limits.h>
 #include <regex.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,10 +15,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define VERSION "0.1.0"
+#define VERSION "0.1.1"
 #define RESPONSE_MAX (1024 * 1024)
 #define CONFIG_MAX (1024 * 1024)
-#define PAGE_SIZE 100U
+#define API_PAGE_SIZE 100U
 #define PAGE_MAX 100U
 
 struct project {
@@ -30,12 +29,12 @@ struct project {
 	const struct source_type *type;
 	char *host, *url, *regex, *include, *exclude, *prefix, *token_env;
 	regex_t extract_re, include_re, exclude_re;
-	bool extract_ready, include_ready, exclude_ready;
+	int extract_ready, include_ready, exclude_ready;
 	unsigned page;
-	bool more;
+	int more;
 	size_t items_seen, items_total;
 	struct curl_slist *headers;
-	bool selected;
+	int selected;
 	CURL *easy;
 	char *body;
 	size_t len;
@@ -59,47 +58,51 @@ static const struct source_type {
 	enum provider provider;
 	enum operation operation;
 } sources[] = {
-	{"github", GITHUB, RELEASE},
-	{"github-tags", GITHUB, TAGS},
-	{"github-commit", GITHUB, COMMIT},
-	{"gitlab", GITLAB, RELEASE},
-	{"gitlab-tags", GITLAB, TAGS},
-	{"gitlab-commit", GITLAB, COMMIT},
-	{"forgejo", FORGE, RELEASE},
-	{"forgejo-tags", FORGE, TAGS},
-	{"forgejo-commit", FORGE, COMMIT},
-	{"gitea", FORGE, RELEASE},
-	{"gitea-tags", FORGE, TAGS},
-	{"gitea-commit", FORGE, COMMIT},
-	{"regex", WEB, EXTRACT},
+    {"github", GITHUB, RELEASE},       {"github-tags", GITHUB, TAGS},
+    {"github-commit", GITHUB, COMMIT}, {"gitlab", GITLAB, RELEASE},
+    {"gitlab-tags", GITLAB, TAGS},     {"gitlab-commit", GITLAB, COMMIT},
+    {"forgejo", FORGE, RELEASE},       {"forgejo-tags", FORGE, TAGS},
+    {"forgejo-commit", FORGE, COMMIT}, {"gitea", FORGE, RELEASE},
+    {"gitea-tags", FORGE, TAGS},       {"gitea-commit", FORGE, COMMIT},
+    {"regex", WEB, EXTRACT},
 };
 
-static const struct source_type *source_lookup(const char *name)
+static const struct source_type *
+source_lookup(const char *name)
 {
-	for (size_t i = 0; name && i < sizeof(sources) / sizeof(*sources); i++)
+	size_t i;
+
+	for (i = 0; name && i < sizeof(sources) / sizeof(*sources); i++)
 		if (!strcmp(name, sources[i].name))
 			return &sources[i];
 	return NULL;
 }
 
-static int project_compare(const void *a, const void *b)
+static int
+project_compare(const void *a, const void *b)
 {
 	const struct project *const *left = a, *const *right = b;
 
 	return strcmp((*left)->name, (*right)->name);
 }
 
-static bool controls(const char *s, size_t n)
+static int
+controls(const char *s, size_t n)
 {
-	for (size_t i = 0; i < n; i++)
+	size_t i;
+
+	for (i = 0; i < n; i++)
 		if ((unsigned char)s[i] < 32 || (unsigned char)s[i] == 127)
-			return true;
-	return false;
+			return 1;
+	return 0;
 }
 
-static bool utf8_valid(const unsigned char *s, size_t n)
+static int
+utf8_valid(const unsigned char *s, size_t n)
 {
-	for (size_t i = 0; i < n;) {
+	size_t i;
+
+	for (i = 0; i < n;) {
 		unsigned c = s[i++], value, min, extra;
 		if (c < 128)
 			continue;
@@ -116,23 +119,25 @@ static bool utf8_valid(const unsigned char *s, size_t n)
 			min = 0x10000;
 			extra = 3;
 		} else {
-			return false;
+			return 0;
 		}
 		if (extra > n - i)
-			return false;
+			return 0;
 		while (extra--) {
 			c = s[i++];
 			if ((c & 0xc0) != 0x80)
-				return false;
+				return 0;
 			value = (value << 6) | (c & 0x3f);
 		}
-		if (value < min || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
-			return false;
+		if (value < min || value > 0x10ffff ||
+		    (value >= 0xd800 && value <= 0xdfff))
+			return 0;
 	}
-	return true;
+	return 1;
 }
 
-static char *trim(char *s)
+static char *
+trim(char *s)
 {
 	char *end;
 
@@ -144,31 +149,38 @@ static char *trim(char *s)
 	return s;
 }
 
-static bool repo_valid(const char *s, bool nested)
+static int
+repo_valid(const char *s, int nested)
 {
-	if (!s)
-		return false;
+	const char *p, *start = s;
 	unsigned separators = 0;
-	const char *start = s;
-	for (const char *p = s; ; p++) {
+
+	if (!s)
+		return 0;
+	for (p = s;; p++) {
 		if (*p == '/' || !*p) {
 			size_t len = (size_t)(p - start);
 			if (!len || (len == 1 && *start == '.') ||
 			    (len == 2 && !memcmp(start, "..", 2)))
-				return false;
+				return 0;
 			if (!*p)
-				return separators && (nested || separators == 1);
+				return separators &&
+				       (nested || separators == 1);
 			separators++;
 			start = p + 1;
-		} else if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-			     (*p >= '0' && *p <= '9') || strchr("-._", *p)))
-			return false;
+		} else if (!((*p >= 'a' && *p <= 'z') ||
+		             (*p >= 'A' && *p <= 'Z') ||
+		             (*p >= '0' && *p <= '9') || strchr("-._", *p)))
+			return 0;
 	}
 }
 
-static void config_free(struct config *cfg)
+static void
+config_free(struct config *cfg)
 {
-	for (size_t i = 0; i < cfg->len; i++) {
+	size_t i;
+
+	for (i = 0; i < cfg->len; i++) {
 		struct project *p = &cfg->items[i];
 		free(p->name);
 		free(p->source);
@@ -196,8 +208,12 @@ static void config_free(struct config *cfg)
 	free(cfg->items);
 }
 
-static int config_read(struct config *cfg, const char *path)
+static int
+config_read(struct config *cfg, const char *path)
 {
+	size_t i;
+	const char *r;
+
 	FILE *file = fopen(path, "r");
 	char *line = NULL;
 	size_t number = 0, total = 0;
@@ -260,19 +276,24 @@ static int config_read(struct config *cfg, const char *path)
 			}
 			s[len - 1] = '\0';
 			s = trim(s + 1);
-			if (!*s || controls(s, strlen(s)) || strpbrk(s, "[]")) {
+			if (!*s || controls(s, strlen(s)) ||
+			    strpbrk(s, "[]")) {
 				error = "invalid project name";
 				break;
 			}
 			if (cfg->len == cfg->capacity) {
-				size_t capacity = cfg->capacity ? cfg->capacity * 2 : 16;
+				size_t capacity =
+				    cfg->capacity ? cfg->capacity * 2 : 16;
+				struct project *items;
+
 				if (capacity < cfg->capacity ||
-				    capacity > SIZE_MAX / sizeof(*cfg->items)) {
+				    capacity >
+				        SIZE_MAX / sizeof(*cfg->items)) {
 					error = "too many projects";
 					break;
 				}
-				struct project *items =
-				    realloc(cfg->items, capacity * sizeof(*items));
+				items = realloc(
+				    cfg->items, capacity * sizeof(*items));
 				if (!items) {
 					error = "out of memory";
 					break;
@@ -332,8 +353,6 @@ static int config_read(struct config *cfg, const char *path)
 			error = "out of memory";
 			break;
 		}
-		if (feof(file))
-			break;
 	}
 	if (ferror(file))
 		error = "cannot read configuration";
@@ -353,79 +372,99 @@ static int config_read(struct config *cfg, const char *path)
 		fprintf(stderr, "nvc: out of memory\n");
 		return -1;
 	}
-	for (size_t i = 0; i < cfg->len; i++)
+	for (i = 0; i < cfg->len; i++)
 		cfg->by_name[i] = &cfg->items[i];
 	qsort(cfg->by_name, cfg->len, sizeof(*cfg->by_name), project_compare);
-	for (size_t i = 1; i < cfg->len; i++) {
-		if (!strcmp(cfg->by_name[i - 1]->name, cfg->by_name[i]->name)) {
-			fprintf(stderr, "nvc: %s: duplicate section: %s\n", path,
-				cfg->by_name[i]->name);
+	for (i = 1; i < cfg->len; i++) {
+		if (!strcmp(cfg->by_name[i - 1]->name,
+		            cfg->by_name[i]->name)) {
+			fprintf(stderr, "nvc: %s: duplicate section: %s\n",
+			        path, cfg->by_name[i]->name);
 			return -1;
 		}
 	}
-	for (size_t i = 0; i < cfg->len; i++) {
+	for (i = 0; i < cfg->len; i++) {
+		int github, gitlab, regex;
+
 		p = &cfg->items[i];
 		p->type = source_lookup(p->source);
 		if (!p->type)
 			goto invalid;
-		bool github = p->type->provider == GITHUB;
-		bool gitlab = p->type->provider == GITLAB;
-		bool regex = p->type->operation == EXTRACT;
-		if ((p->sort && (p->type->operation != TAGS || strcmp(p->sort, "numeric"))) ||
+		github = p->type->provider == GITHUB;
+		gitlab = p->type->provider == GITLAB;
+		regex = p->type->operation == EXTRACT;
+		if ((p->sort && (p->type->operation != TAGS ||
+		                 strcmp(p->sort, "numeric"))) ||
 		    ((p->type->operation == COMMIT) != (p->branch != NULL)) ||
-		    (p->branch && (p->prefix || !strcmp(p->branch, ".") || !strcmp(p->branch, ".."))) ||
-		    (regex ? (!p->url || !p->regex || p->repo || p->host || p->token_env)
-			   : (p->url || p->regex || (github ? p->host != NULL : !p->host) ||
-			      !repo_valid(p->repo, gitlab) || (gitlab && strstr(p->repo, "..")))))
+		    (p->branch && (p->prefix || !strcmp(p->branch, ".") ||
+		                   !strcmp(p->branch, ".."))) ||
+		    (regex ? (!p->url || !p->regex || p->repo || p->host ||
+		              p->token_env)
+		           : (p->url || p->regex ||
+		              (github ? p->host != NULL : !p->host) ||
+		              !repo_valid(p->repo, gitlab) ||
+		              (gitlab && strstr(p->repo, "..")))))
 			goto invalid;
 		if (p->host || p->url) {
 			const char *value = p->host ? p->host : p->url;
-			if (strncmp(value, "https://", 8) || value[8] == '/' || strchr(value, '#') ||
+			CURLU *u;
+			CURLUcode result;
+			if (strncmp(value, "https://", 8) || value[8] == '/' ||
+			    strchr(value, '#') ||
 			    (p->host && strpbrk(value + 8, "/?")))
 				goto invalid;
-			CURLU *u = curl_url();
+			u = curl_url();
 			if (!u) {
-				fprintf(stderr, "nvc: %s: cannot allocate URL handle\n", p->name);
+				fprintf(
+				    stderr,
+				    "nvc: %s: cannot allocate URL handle\n",
+				    p->name);
 				return -1;
 			}
-			CURLUcode result = curl_url_set(u, CURLUPART_URL, value, CURLU_DISALLOW_USER);
+			result = curl_url_set(
+			    u, CURLUPART_URL, value, CURLU_DISALLOW_USER);
 			curl_url_cleanup(u);
 			if (result != CURLUE_OK)
 				goto invalid;
 		}
 		if (p->token_env) {
-			if (!isalpha((unsigned char)p->token_env[0]) && p->token_env[0] != '_')
+			if (!isalpha((unsigned char)p->token_env[0]) &&
+			    p->token_env[0] != '_')
 				goto invalid;
-			for (const char *r = p->token_env; *r; r++)
+			for (r = p->token_env; *r; r++)
 				if (!isalnum((unsigned char)*r) && *r != '_')
 					goto invalid;
 		}
 		if (p->regex) {
 			if (regcomp(&p->extract_re, p->regex, REG_EXTENDED))
 				goto invalid;
-			p->extract_ready = true;
+			p->extract_ready = 1;
 			if (p->extract_re.re_nsub < 1)
 				goto invalid;
 		}
 		if (p->include) {
-			if (regcomp(&p->include_re, p->include, REG_EXTENDED | REG_NOSUB))
+			if (regcomp(&p->include_re, p->include,
+			            REG_EXTENDED | REG_NOSUB))
 				goto invalid;
-			p->include_ready = true;
+			p->include_ready = 1;
 		}
 		if (p->exclude) {
-			if (regcomp(&p->exclude_re, p->exclude, REG_EXTENDED | REG_NOSUB))
+			if (regcomp(&p->exclude_re, p->exclude,
+			            REG_EXTENDED | REG_NOSUB))
 				goto invalid;
-			p->exclude_ready = true;
+			p->exclude_ready = 1;
 		}
 		continue;
 	invalid:
-		fprintf(stderr, "nvc: %s: invalid source configuration\n", p->name);
+		fprintf(stderr, "nvc: %s: invalid source configuration\n",
+		        p->name);
 		return -1;
 	}
 	return 0;
 }
 
-static size_t body_write(char *data, size_t size, size_t count, void *arg)
+static size_t
+body_write(char *data, size_t size, size_t count, void *arg)
 {
 	struct project *p = arg;
 	size_t n;
@@ -461,16 +500,19 @@ static size_t body_write(char *data, size_t size, size_t count, void *arg)
 	return n;
 }
 
-static bool has_next_relation(const char *s, const char *end, bool quoted)
+static int
+has_next_relation(const char *s, const char *end, int quoted)
 {
 	size_t matched = 0;
 	for (; s < end; s++) {
+		unsigned char c;
+
 		if (quoted && *s == '\\')
 			s++;
-		unsigned char c = (unsigned char)*s;
+		c = (unsigned char)*s;
 		if (c == ' ' || c == '\t') {
 			if (matched == 4)
-				return true;
+				return 1;
 			matched = 0;
 		} else if (matched < 4 && tolower(c) == "next"[matched]) {
 			matched++;
@@ -481,26 +523,32 @@ static bool has_next_relation(const char *s, const char *end, bool quoted)
 	return matched == 4;
 }
 
-static bool link_has_next(const char *s)
+static int
+link_has_next(const char *s)
 {
 	while (*(s += strspn(s, ", \t"))) {
+		int rel_seen = 0, next = 0, anchored = 0;
+
 		if (*s++ != '<' || !(s = strchr(s, '>')))
-			return false;
+			return 0;
 		s++;
-		bool rel_seen = false, next = false, anchored = false;
 		while (*(s += strspn(s, " \t")) == ';') {
+			const char *name, *value, *end;
+			size_t len;
+			int rel, quoted = 0;
+
 			s++;
 			s += strspn(s, " \t");
-			const char *name = s;
-			size_t len = strcspn(s, "=;, \t");
+			name = s;
+			len = strcspn(s, "=;, \t");
 			if (!len)
-				return false;
+				return 0;
 			s += len;
-			bool rel = len == 3 && !strncasecmp(name, "rel", 3);
-			anchored |= len == 6 && !strncasecmp(name, "anchor", 6);
+			rel = len == 3 && !strncasecmp(name, "rel", 3);
+			anchored |=
+			    len == 6 && !strncasecmp(name, "anchor", 6);
 			s += strspn(s, " \t");
-			const char *value = s, *end = s;
-			bool quoted = false;
+			value = end = s;
 			if (*s == '=') {
 				s++;
 				s += strspn(s, " \t");
@@ -513,13 +561,13 @@ static bool link_has_next(const char *s)
 					}
 					end = s;
 					if (*s++ != '"')
-						return false;
+						return 0;
 				} else {
 					value = s;
 					s += strcspn(s, ";, \t");
 					end = s;
 					if (value == end)
-						return false;
+						return 0;
 				}
 			}
 			if (rel && !rel_seen)
@@ -527,37 +575,43 @@ static bool link_has_next(const char *s)
 			rel_seen |= rel;
 		}
 		if (*s && *s != ',')
-			return false;
+			return 0;
 		if (next && !anchored)
-			return true;
+			return 1;
 	}
-	return false;
+	return 0;
 }
 
-static bool page_number(const char *s, size_t *number)
+static int
+page_number(const char *s, size_t *number)
 {
-	if (*s < '0' || *s > '9')
-		return false;
 	size_t value = 0;
+
+	if (*s < '0' || *s > '9')
+		return 0;
 	for (; *s >= '0' && *s <= '9'; s++) {
 		unsigned digit = (unsigned)(*s - '0');
-		value = value > (SIZE_MAX - digit) / 10 ? SIZE_MAX : value * 10 + digit;
+		value = value > (SIZE_MAX - digit) / 10 ? SIZE_MAX
+		                                        : value * 10 + digit;
 	}
 	*number = value;
 	return !*s;
 }
 
-static const char *pagination(struct project *p, size_t count)
+static const char *
+pagination(struct project *p, size_t count)
 {
 	struct curl_header *h;
-	CURLHcode code = curl_easy_header(p->easy, "Link", 0, CURLH_HEADER, -1, &h);
+	int next = count == API_PAGE_SIZE, has_total = 0;
+	size_t total = 0;
+	CURLHcode code =
+	    curl_easy_header(p->easy, "Link", 0, CURLH_HEADER, -1, &h);
 	if (code == CURLHE_NOT_BUILT_IN)
 		return "libcurl header API unavailable";
-	if (code != CURLHE_OK && code != CURLHE_MISSING && code != CURLHE_NOHEADERS)
+	if (code != CURLHE_OK && code != CURLHE_MISSING &&
+	    code != CURLHE_NOHEADERS)
 		return "cannot read pagination headers";
 
-	bool next = count == PAGE_SIZE, has_total = false;
-	size_t total = 0;
 	h = NULL;
 	while ((h = curl_easy_nextheader(p->easy, CURLH_HEADER, -1, h))) {
 		size_t n;
@@ -565,13 +619,14 @@ static const char *pagination(struct project *p, size_t count)
 			next |= link_has_next(h->value);
 		} else if (!strcasecmp(h->name, "X-Next-Page")) {
 			if (page_number(h->value, &n) && n)
-				next = true;
+				next = 1;
 		} else if ((!strcasecmp(h->name, "X-Total-Count") ||
-			    (p->type->provider == GITLAB && !strcasecmp(h->name, "X-Total"))) &&
-			   page_number(h->value, &n)) {
+		            (p->type->provider == GITLAB &&
+		             !strcasecmp(h->name, "X-Total"))) &&
+		           page_number(h->value, &n)) {
 			if (n > total)
 				total = n;
-			has_total = true;
+			has_total = 1;
 		}
 	}
 	if (has_total)
@@ -583,19 +638,23 @@ static const char *pagination(struct project *p, size_t count)
 		return "empty page before pagination ended";
 	if (p->page == PAGE_MAX)
 		return "pagination exceeds 100 pages";
-	p->more = true;
+	p->more = 1;
 	return NULL;
 }
 
-static size_t header_read(char *data, size_t size, size_t count, void *arg)
+static size_t
+header_read(char *data, size_t size, size_t count, void *arg)
 {
 	struct project *p = arg;
+	size_t n;
+
 	(void)data;
 	if (size && count > SIZE_MAX / size)
 		return 0;
-	size_t n = size * count;
+	n = size * count;
 	if (n > 8192) {
-		snprintf(p->error, sizeof(p->error), "response header exceeds 8 KiB");
+		snprintf(p->error, sizeof(p->error),
+		         "response header exceeds 8 KiB");
 		return 0;
 	}
 	return n;
@@ -603,19 +662,23 @@ static size_t header_read(char *data, size_t size, size_t count, void *arg)
 
 #include "source.inc"
 
-static int request_start(CURLM *multi, struct project *p, const char *test_base,
-			 long timeout, bool http2)
+static int
+request_start(CURLM *multi, struct project *p, const char *test_base,
+              long timeout, int http2)
 {
 	char *url, *escaped;
-	const char *origin = test_base ? test_base : p->host ? p->host : "https://api.github.com";
+	const char *origin = test_base ? test_base
+	                     : p->host ? p->host
+	                               : "https://api.github.com";
 	size_t len = strlen(origin) + (p->repo ? strlen(p->repo) * 3 : 0) +
-		     (p->branch ? strlen(p->branch) * 3 : 0) + (p->url ? strlen(p->url) : 0) + 160;
+	             (p->branch ? strlen(p->branch) * 3 : 0) +
+	             (p->url ? strlen(p->url) : 0) + 160;
 	CURLcode code = CURLE_OK;
 	CURLMcode mc;
 	p->len = 0;
 	if (p->body)
 		p->body[0] = 0;
-	p->more = false;
+	p->more = 0;
 	p->page++;
 	url = malloc(len);
 	p->easy = curl_easy_init();
@@ -627,14 +690,18 @@ static int request_start(CURLM *multi, struct project *p, const char *test_base,
 	if (p->url) {
 		if (test_base) {
 			const char *path = strpbrk(p->url + 8, "/?");
-			snprintf(url, len, "%s%s%s", origin, path && *path == '/' ? "" : "/",
-				 path ? path : "");
+			snprintf(url, len, "%s%s%s", origin,
+			         path && *path == '/' ? "" : "/",
+			         path ? path : "");
 		} else {
 			snprintf(url, len, "%s", p->url);
 		}
 	} else if (p->type->provider == GITLAB) {
+		char *branch;
+
 		escaped = curl_easy_escape(p->easy, p->repo, 0);
-		char *branch = p->branch ? curl_easy_escape(p->easy, p->branch, 0) : NULL;
+		branch =
+		    p->branch ? curl_easy_escape(p->easy, p->branch, 0) : NULL;
 		if (!escaped || (p->branch && !branch)) {
 			curl_free(escaped);
 			curl_free(branch);
@@ -642,14 +709,20 @@ static int request_start(CURLM *multi, struct project *p, const char *test_base,
 			goto fail;
 		}
 		if (p->type->operation == COMMIT)
-			snprintf(url, len, "%s/api/v4/projects/%s/repository/branches/%s",
-				 origin, escaped, branch);
+			snprintf(
+			    url, len,
+			    "%s/api/v4/projects/%s/repository/branches/%s",
+			    origin, escaped, branch);
 		else {
-			bool tags = p->type->operation == TAGS;
-			snprintf(url, len,
-				 "%s/api/v4/projects/%s/%s?order_by=%s&sort=desc&per_page=%u&page=%u",
-				 origin, escaped, tags ? "repository/tags" : "releases",
-				 tags ? "updated" : "released_at", PAGE_SIZE, p->page);
+			int tags = p->type->operation == TAGS;
+			snprintf(
+			    url, len,
+			    "%s/api/v4/projects/%s/"
+			    "%s?order_by=%s&sort=desc&per_page=%u&page=%u",
+			    origin, escaped,
+			    tags ? "repository/tags" : "releases",
+			    tags ? "updated" : "released_at", API_PAGE_SIZE,
+			    p->page);
 		}
 		curl_free(escaped);
 		curl_free(branch);
@@ -660,25 +733,30 @@ static int request_start(CURLM *multi, struct project *p, const char *test_base,
 			goto fail;
 		}
 		snprintf(url, len, "%s%s/repos/%s/branches/%s", origin,
-			 p->type->provider == GITHUB ? "" : "/api/v1", p->repo, escaped);
+		         p->type->provider == GITHUB ? "" : "/api/v1", p->repo,
+		         escaped);
 		curl_free(escaped);
 	} else if (p->type->operation == TAGS) {
-		bool github = p->type->provider == GITHUB;
+		int github = p->type->provider == GITHUB;
 		snprintf(url, len, "%s%s/repos/%s/tags?%s=%u&page=%u", origin,
-			 github ? "" : "/api/v1", p->repo, github ? "per_page" : "limit",
-			 PAGE_SIZE, p->page);
+		         github ? "" : "/api/v1", p->repo,
+		         github ? "per_page" : "limit", API_PAGE_SIZE,
+		         p->page);
 	} else if (p->type->provider == GITHUB) {
-		snprintf(url, len, "%s/repos/%s/releases/latest", origin, p->repo);
+		snprintf(url, len, "%s/repos/%s/releases/latest", origin,
+		         p->repo);
 	} else {
-		snprintf(url, len,
-			 "%s/api/v1/repos/%s/releases?draft=false&pre-release=false&limit=%u&page=%u",
-			 origin, p->repo, PAGE_SIZE, p->page);
+		snprintf(
+		    url, len,
+		    "%s/api/v1/repos/%s/"
+		    "releases?draft=false&pre-release=false&limit=%u&page=%u",
+		    origin, p->repo, API_PAGE_SIZE, p->page);
 	}
-#define SETOPT(option, value)                                                                      \
-	do {                                                                                       \
-		code = curl_easy_setopt(p->easy, option, value);                                   \
-		if (code != CURLE_OK)                                                              \
-			goto setup_fail;                                                           \
+#define SETOPT(option, value)                                                 \
+	do {                                                                  \
+		code = curl_easy_setopt(p->easy, option, value);              \
+		if (code != CURLE_OK)                                         \
+			goto setup_fail;                                      \
 	} while (0)
 	SETOPT(CURLOPT_URL, url);
 	SETOPT(CURLOPT_HTTPHEADER, p->headers);
@@ -711,15 +789,20 @@ setup_fail:
 	snprintf(p->error, sizeof(p->error), "%s", curl_easy_strerror(code));
 fail:
 	if (!p->error[0])
-		snprintf(p->error, sizeof(p->error), "cannot encode request path");
+		snprintf(p->error, sizeof(p->error),
+		         "cannot encode request path");
 	if (p->easy)
 		curl_easy_cleanup(p->easy);
 	p->easy = NULL;
 	return -1;
 }
 
-static int fetch(struct config *cfg, unsigned jobs)
+static int
+fetch(struct config *cfg, unsigned jobs)
 {
+	size_t i;
+	const unsigned char *r;
+
 	CURLM *multi = NULL;
 	const char *test_base = NULL;
 	long timeout = 30000;
@@ -729,6 +812,7 @@ static int fetch(struct config *cfg, unsigned jobs)
 	CURLMcode mc = CURLM_OK;
 	const char *error = "cannot allocate HTTP resources";
 	const char *token = NULL;
+	int http2;
 
 #ifdef NVC_TEST
 	const char *test_timeout = getenv("NVC_TEST_TIMEOUT_MS");
@@ -737,26 +821,33 @@ static int fetch(struct config *cfg, unsigned jobs)
 	test_base = getenv("NVC_TEST_URL");
 	if (!test_base || strncmp(test_base, loopback, prefix_len) ||
 	    !page_number(test_base + prefix_len, &n) || !n || n > 65535) {
-		fprintf(stderr, "nvc: fixture requires a loopback HTTP origin\n");
+		fprintf(stderr,
+		        "nvc: fixture requires a loopback HTTP origin\n");
 		return -1;
 	}
 	if (test_timeout) {
-		if (!page_number(test_timeout, &n) || !n || n > (size_t)timeout) {
+		if (!page_number(test_timeout, &n) || !n ||
+		    n > (size_t)timeout) {
 			fprintf(stderr, "nvc: invalid fixture timeout\n");
 			return -1;
 		}
 		timeout = (long)n;
 	}
 #endif
-	bool http2 = (curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_HTTP2) != 0;
+	http2 = (curl_version_info(CURLVERSION_NOW)->features &
+	             CURL_VERSION_HTTP2) != 0;
 	multi = curl_multi_init();
 	if (!multi)
 		goto done;
-	for (size_t i = 0; i < cfg->len; i++) {
+	for (i = 0; i < cfg->len; i++) {
 		struct project *p = &cfg->items[i];
+		const char *secret = NULL;
+		size_t len;
+		char *auth;
+		struct curl_slist *next;
+
 		if (!p->selected)
 			continue;
-		const char *secret = NULL;
 		if (p->token_env) {
 			secret = getenv(p->token_env);
 		} else if (p->type->provider == GITHUB) {
@@ -767,65 +858,84 @@ static int fetch(struct config *cfg, unsigned jobs)
 			}
 			secret = token;
 		}
-		p->headers = curl_slist_append(NULL, "Accept: application/json");
+		p->headers =
+		    curl_slist_append(NULL, "Accept: application/json");
 		if (!p->headers)
 			goto done;
 		if (!secret || !*secret)
 			continue;
-		for (const unsigned char *r = (const unsigned char *)secret; *r; r++)
+		for (r = (const unsigned char *)secret; *r; r++)
 			if (*r <= 32 || *r >= 127) {
-				snprintf(p->error, sizeof(p->error), "invalid authentication token");
+				snprintf(p->error, sizeof(p->error),
+				         "invalid authentication token");
 				break;
 			}
 		if (p->error[0])
 			continue;
-		size_t len = strlen(secret) + 32;
-		char *auth = malloc(len);
+		len = strlen(secret) + 32;
+		auth = malloc(len);
 		if (!auth)
 			goto done;
 		snprintf(auth, len, "%s%s",
-			 (p->type->provider == GITLAB) ? "PRIVATE-TOKEN: " : "Authorization: Bearer ",
-			 secret);
-		struct curl_slist *next = curl_slist_append(p->headers, auth);
+		         (p->type->provider == GITLAB)
+		             ? "PRIVATE-TOKEN: "
+		             : "Authorization: Bearer ",
+		         secret);
+		next = curl_slist_append(p->headers, auth);
 		free(auth);
 		if (!next)
 			goto done;
 		p->headers = next;
 	}
 	while (cursor < cfg->len || active) {
+		int running, pending;
+		CURLMsg *msg;
+
 		while (cursor < cfg->len && active < jobs) {
 			struct project *p = &cfg->items[cursor++];
 			if (p->selected && !p->error[0] &&
-			    !request_start(multi, p, test_base, timeout, http2))
+			    !request_start(multi, p, test_base, timeout,
+			                   http2))
 				active++;
 		}
-		int running, pending;
 		mc = curl_multi_perform(multi, &running);
 		if (mc != CURLM_OK)
 			goto done;
-		CURLMsg *msg;
 		while ((msg = curl_multi_info_read(multi, &pending))) {
 			char *owner;
+			struct project *p;
+			long http;
+
 			if (msg->msg != CURLMSG_DONE)
 				continue;
-			if (curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &owner) != CURLE_OK) {
+			if (curl_easy_getinfo(msg->easy_handle,
+			                      CURLINFO_PRIVATE,
+			                      &owner) != CURLE_OK) {
 				error = "cannot identify completed request";
 				goto done;
 			}
-			struct project *p = (struct project *)owner;
-			long http;
+			p = (struct project *)owner;
 			if (msg->data.result != CURLE_OK) {
 				if (!p->error[0])
-					snprintf(p->error, sizeof(p->error), "request: %s",
-						 curl_easy_strerror(msg->data.result));
-			} else if (curl_easy_getinfo(p->easy, CURLINFO_RESPONSE_CODE, &http) != CURLE_OK) {
-				snprintf(p->error, sizeof(p->error), "cannot read HTTP status");
+					snprintf(p->error, sizeof(p->error),
+					         "request: %s",
+					         curl_easy_strerror(
+					             msg->data.result));
+			} else if (curl_easy_getinfo(p->easy,
+			                             CURLINFO_RESPONSE_CODE,
+			                             &http) != CURLE_OK) {
+				snprintf(p->error, sizeof(p->error),
+				         "cannot read HTTP status");
 			} else if (http != 200) {
-				snprintf(p->error, sizeof(p->error), "HTTP %ld%s", http,
-					 http == 404   ? ": source item missing or repository not accessible"
-					 : http == 403 ? ": rate limit or permission denied"
-					 : http == 429 ? ": rate limit exceeded"
-						       : "");
+				snprintf(
+				    p->error, sizeof(p->error), "HTTP %ld%s",
+				    http,
+				    http == 404 ? ": source item missing or "
+				                  "repository not accessible"
+				    : http == 403
+				        ? ": rate limit or permission denied"
+				    : http == 429 ? ": rate limit exceeded"
+				                  : "");
 			} else {
 				source_parse(p);
 			}
@@ -834,7 +944,8 @@ static int fetch(struct config *cfg, unsigned jobs)
 				goto done;
 			curl_easy_cleanup(p->easy);
 			p->easy = NULL;
-			if (p->more && !request_start(multi, p, test_base, timeout, http2))
+			if (p->more && !request_start(multi, p, test_base,
+			                              timeout, http2))
 				continue;
 			active--;
 			free(p->body);
@@ -850,8 +961,9 @@ static int fetch(struct config *cfg, unsigned jobs)
 	status = 0;
 done:
 	if (status)
-		fprintf(stderr, "nvc: %s\n", mc != CURLM_OK ? curl_multi_strerror(mc) : error);
-	for (size_t i = 0; i < cfg->len; i++) {
+		fprintf(stderr, "nvc: %s\n",
+		        mc != CURLM_OK ? curl_multi_strerror(mc) : error);
+	for (i = 0; i < cfg->len; i++) {
 		struct project *p = &cfg->items[i];
 		if (p->easy) {
 			curl_multi_remove_handle(multi, p->easy);
@@ -866,7 +978,8 @@ done:
 
 #include "state.inc"
 
-static void usage(FILE *out)
+static void
+usage(FILE *out)
 {
 	fputs("Usage: nvc -c FILE [-j N] [PROJECT ...]\n"
 	      "       nvc check -c FILE -s STATE [-j N] [PROJECT ...]\n"
@@ -880,24 +993,32 @@ static void usage(FILE *out)
 	      out);
 }
 
-int main(int argc, char **argv)
+int
+main(int argc, char **argv)
 {
+	size_t i;
+	int argi;
+
 	struct config cfg = {0};
 	const char *path = NULL, *state = NULL, *command = NULL;
-	if (argc > 1 && (!strcmp(argv[1], "check") || !strcmp(argv[1], "compare") ||
-			 !strcmp(argv[1], "accept"))) {
+	unsigned jobs = 8;
+	int opt, status = 1;
+	static const struct option options[] = {
+	    {"help", no_argument, NULL, 'h'},
+	    {"version", no_argument, NULL, 'V'},
+	    {NULL, 0, NULL, 0}};
+
+	if (argc > 1 &&
+	    (!strcmp(argv[1], "check") || !strcmp(argv[1], "compare") ||
+	     !strcmp(argv[1], "accept"))) {
 		command = argv[1];
 		argv++;
 		argc--;
 	}
-	unsigned jobs = 8;
-	int opt, status = 1;
-	static const struct option options[] = {{"help", no_argument, NULL, 'h'},
-						{"version", no_argument, NULL, 'V'},
-						{NULL, 0, NULL, 0}};
 
 	opterr = 0;
-	while ((opt = getopt_long(argc, argv, "c:s:j:hV", options, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "c:s:j:hV", options, NULL)) !=
+	       -1) {
 		switch (opt) {
 		case 's':
 			state = optarg;
@@ -906,17 +1027,21 @@ int main(int argc, char **argv)
 			path = optarg;
 			break;
 		case 'j': {
-			if (command && strcmp(command, "check")) {
-				fprintf(stderr, "nvc: -j requires a network check\n");
-				return 1;
-			}
 			char *end;
 			long n;
+
+			if (command && strcmp(command, "check")) {
+				fprintf(stderr,
+				        "nvc: -j requires a network check\n");
+				return 1;
+			}
 			errno = 0;
 			n = strtol(optarg, &end, 10);
-			if (!*optarg || strspn(optarg, "0123456789") != strlen(optarg) || *end ||
-			    errno || n < 1 || n > 64) {
-				fprintf(stderr, "nvc: concurrency must be 1-64\n");
+			if (!*optarg ||
+			    strspn(optarg, "0123456789") != strlen(optarg) ||
+			    *end || errno || n < 1 || n > 64) {
+				fprintf(stderr,
+				        "nvc: concurrency must be 1-64\n");
 				return 1;
 			}
 			jobs = (unsigned)n;
@@ -953,17 +1078,41 @@ int main(int argc, char **argv)
 	}
 	if (config_read(&cfg, path))
 		goto done;
-	for (size_t i = 0; i < cfg.len; i++)
-		cfg.items[i].selected = optind == argc;
-	for (int i = optind; i < argc; i++) {
-		struct project key = {.name = argv[i]}, *key_ptr = &key;
-		struct project **found =
-		    bsearch(&key_ptr, cfg.by_name, cfg.len, sizeof(*cfg.by_name), project_compare);
-		if (!found) {
-			fprintf(stderr, "nvc: unknown project: %s\n", argv[i]);
+	if (state) {
+		struct stat config_stat, state_stat;
+		int state_exists;
+
+		if (stat(path, &config_stat)) {
+			fprintf(stderr, "nvc: cannot stat configuration: %s\n",
+			        strerror(errno));
 			goto done;
 		}
-		(*found)->selected = true;
+		state_exists = stat(state, &state_stat) == 0;
+		if (!state_exists && errno != ENOENT) {
+			fprintf(stderr, "nvc: cannot stat state: %s\n",
+			        strerror(errno));
+			goto done;
+		}
+		if (state_exists && config_stat.st_dev == state_stat.st_dev &&
+		    config_stat.st_ino == state_stat.st_ino) {
+			fprintf(stderr, "nvc: configuration and state must be "
+			                "different files\n");
+			goto done;
+		}
+	}
+	for (i = 0; i < cfg.len; i++)
+		cfg.items[i].selected = optind == argc;
+	for (argi = optind; argi < argc; argi++) {
+		struct project key = {.name = argv[argi]}, *key_ptr = &key;
+		struct project **found =
+		    bsearch(&key_ptr, cfg.by_name, cfg.len,
+		            sizeof(*cfg.by_name), project_compare);
+		if (!found) {
+			fprintf(stderr, "nvc: unknown project: %s\n",
+			        argv[argi]);
+			goto done;
+		}
+		(*found)->selected = 1;
 	}
 	if (command && strcmp(command, "check")) {
 		status = state_run(&cfg, state, command);
@@ -971,16 +1120,17 @@ int main(int argc, char **argv)
 	}
 	if (fetch(&cfg, jobs)) {
 		if (command) {
-			for (size_t i = 0; i < cfg.len; i++)
+			for (i = 0; i < cfg.len; i++)
 				if (cfg.items[i].selected)
-					snprintf(cfg.items[i].error, sizeof(cfg.items[i].error),
-						 "check aborted");
+					snprintf(cfg.items[i].error,
+					         sizeof(cfg.items[i].error),
+					         "check aborted");
 			state_run(&cfg, state, command);
 		}
 		goto done;
 	}
 	status = command ? state_run(&cfg, state, command) : 0;
-	for (size_t i = 0; i < cfg.len; i++) {
+	for (i = 0; i < cfg.len; i++) {
 		struct project *p = &cfg.items[i];
 		if (!p->selected)
 			continue;
