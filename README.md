@@ -6,7 +6,7 @@ a version from an HTTPS page with a regex. Checks run concurrently.
 
 ## Build
 
-Build with a C17 compiler, GNU make, pkg-config, libcurl 7.85 or later with
+Build with a C99 compiler, GNU make, pkg-config, libcurl 7.85 or later with
 HTTPS and the header API, json-c 0.15 or later, POSIX interfaces, `getopt_long`,
 and a CA store. Use `gmake` on systems that name GNU make that way.
 

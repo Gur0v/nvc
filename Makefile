@@ -11,13 +11,13 @@ WARNINGS = -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 all: nvc
 
 nvc: nvc.c source.inc state.inc
-	$(CC) $(CPPFLAGS) $(DEP_CPPFLAGS) $(CFLAGS) -std=c17 $(WARNINGS) $(LDFLAGS) -o $@ $< $(DEP_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(DEP_CPPFLAGS) $(CFLAGS) -std=c99 $(WARNINGS) $(LDFLAGS) -o $@ $< $(DEP_LDLIBS) $(LDLIBS)
 
 nvc-test: nvc.c source.inc state.inc
-	$(CC) $(CPPFLAGS) $(DEP_CPPFLAGS) $(CFLAGS) -std=c17 $(WARNINGS) -DNVC_TEST $(LDFLAGS) -o $@ $< $(DEP_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(DEP_CPPFLAGS) $(CFLAGS) -std=c99 $(WARNINGS) -DNVC_TEST $(LDFLAGS) -o $@ $< $(DEP_LDLIBS) $(LDLIBS)
 
 test: nvc nvc-test
-	$(PYTHON) -I tests/test.py ./nvc-test
+	$(PYTHON) -I tests/test.py ./nvc-test ./nvc
 
 clean:
 	rm -f nvc nvc-test
